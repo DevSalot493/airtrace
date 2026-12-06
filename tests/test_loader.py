@@ -39,6 +39,11 @@ SELECT count(*) FROM readings r
 JOIN station_parameters sp ON sp.id = r.station_parameter_id
 WHERE sp.station_id = {STATION}
 """
+SCOPED = f"""
+FROM readings r
+JOIN station_parameters sp ON sp.id = r.station_parameter_id
+WHERE sp.station_id = {STATION}
+"""
 
 
 async def test_replay_five_times_leaves_one_row_per_key(conn: AsyncConnection) -> None:
@@ -62,9 +67,14 @@ async def test_replay_five_times_leaves_one_row_per_key(conn: AsyncConnection) -
 async def test_archive_overwrites_api_value_without_double_count(conn: AsyncConnection) -> None:
     await seed_station(conn)
     await load_archive_day(conn, STATION, DAY, [make_row(10, "pm10", UG, 0, "50")])
-    await conn.execute(text("UPDATE readings SET source = 'api', value = 1"))
+    await conn.execute(
+        text(
+            "UPDATE readings SET source = 'api', value = 1 WHERE station_parameter_id IN "
+            f"(SELECT id FROM station_parameters WHERE station_id = {STATION})"
+        )
+    )
     await load_archive_day(conn, STATION, DAY, [make_row(10, "pm10", UG, 0, "50")])
-    value, source = (await conn.execute(text("SELECT value, source FROM readings"))).one()
+    value, source = (await conn.execute(text(f"SELECT r.value, r.source {SCOPED}"))).one()
     assert (value, source) == (Decimal("50"), "archive")
     assert await scalar(conn, READINGS_COUNT) == 1
 
@@ -73,7 +83,7 @@ async def test_patched_archive_value_replaces_old_one(conn: AsyncConnection) -> 
     await seed_station(conn)
     await load_archive_day(conn, STATION, DAY, [make_row(10, "pm10", UG, 0, "50")])
     await load_archive_day(conn, STATION, DAY, [make_row(10, "pm10", UG, 0, "55")])
-    assert await scalar(conn, "SELECT value FROM readings") == 55
+    assert await scalar(conn, f"SELECT r.value {SCOPED}") == 55
     assert await scalar(conn, READINGS_COUNT) == 1
 
 
@@ -83,7 +93,7 @@ async def test_two_sensors_same_key_in_one_file(conn: AsyncConnection) -> None:
     result = await load_archive_day(conn, STATION, DAY, rows)
     assert result.duplicates_in_file == 1
     assert await scalar(conn, READINGS_COUNT) == 1
-    assert await scalar(conn, "SELECT value FROM readings") == 60  # provisional rule
+    assert await scalar(conn, f"SELECT r.value {SCOPED}") == 60  # provisional rule
 
 
 async def test_sensor_id_change_maps_to_same_series(conn: AsyncConnection) -> None:

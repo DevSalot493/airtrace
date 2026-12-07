@@ -87,13 +87,14 @@ async def test_patched_archive_value_replaces_old_one(conn: AsyncConnection) -> 
     assert await scalar(conn, READINGS_COUNT) == 1
 
 
-async def test_two_sensors_same_key_in_one_file(conn: AsyncConnection) -> None:
+async def test_duplicate_key_keeps_highest_sensor_id(conn: AsyncConnection) -> None:
     await seed_station(conn)
-    rows = [make_row(10, "pm10", UG, 0, "50"), make_row(11, "pm10", UG, 0, "60")]
+    # Highest sensor id comes first in the file, so the result cannot depend on row order.
+    rows = [make_row(11, "pm10", UG, 0, "60"), make_row(10, "pm10", UG, 0, "50")]
     result = await load_archive_day(conn, STATION, DAY, rows)
     assert result.duplicates_in_file == 1
     assert await scalar(conn, READINGS_COUNT) == 1
-    assert await scalar(conn, f"SELECT r.value {SCOPED}") == 60  # provisional rule
+    assert await scalar(conn, f"SELECT r.value {SCOPED}") == 60
 
 
 async def test_sensor_id_change_maps_to_same_series(conn: AsyncConnection) -> None:

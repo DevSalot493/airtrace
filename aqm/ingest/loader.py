@@ -40,8 +40,8 @@ ON CONFLICT (openaq_sensor_id) DO UPDATE
 """
 
 # Two sensors can report the same series and timestamp inside one file. One statement
-# cannot touch a row twice, so keep one row per key. PROVISIONAL rule: highest sensor id.
-# Step 1C decides the final rule after duplicate profiling.
+# cannot touch a row twice, so keep one row per key: the highest sensor id wins. Profiling
+# found no real duplicates (docs/architecture.md); this is a deterministic safety net.
 UPSERT_READINGS = """
 INSERT INTO readings (station_parameter_id, ts, value, source)
 SELECT DISTINCT ON (sp.id, s.ts) sp.id, s.ts, s.value, 'archive'

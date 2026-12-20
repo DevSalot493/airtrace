@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import os
+import socket
 import time
 from datetime import date
 from pathlib import Path
@@ -15,6 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from aqm.ingest.downloader import STATIONS, download, list_files
 from aqm.ingest.loader import load_archive_day, mark_job_failed
 from aqm.ingest.parser import parse_file
+from aqm.jobs.claim import enqueue_jobs
+from aqm.jobs.worker import archive_handler, worker_loop
 
 SEED_STATION = """
 INSERT INTO stations (id, name, provider, licence_note)
@@ -85,6 +88,31 @@ async def stats() -> None:
     await engine.dispose()
 
 
+async def enqueue_days(station_ids: list[int], start: date, end: date) -> None:
+    engine = make_engine()
+    await seed_stations(engine)
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        for sid in station_ids:
+            found = await list_files(client, sid, start, end)
+            created = await enqueue_jobs(engine, "archive", sid, [f.day for f in found])
+            print(f"{sid} {STATIONS[sid]}: {len(found)} files, {created} new jobs")
+    await engine.dispose()
+
+
+async def work(name: str, data_dir: Path, lease: float, exit_when_idle: bool) -> None:
+    engine = make_engine()
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        handled = await worker_loop(
+            engine,
+            name,
+            archive_handler(engine, client, data_dir),
+            lease_seconds=lease,
+            exit_when_idle=exit_when_idle,
+        )
+    print(f"{name}: handled {handled} jobs")
+    await engine.dispose()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="aqm")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -94,13 +122,28 @@ def main() -> None:
     bf.add_argument("--to", dest="end", type=date.fromisoformat, required=True)
     bf.add_argument("--data-dir", type=Path, default=Path("data"))
     sub.add_parser("stats", help="row counts and job status")
+    eq = sub.add_parser("enqueue", help="create archive jobs for days that have files")
+    eq.add_argument("--stations", nargs="+", type=int, default=list(STATIONS))
+    eq.add_argument("--from", dest="start", type=date.fromisoformat, required=True)
+    eq.add_argument("--to", dest="end", type=date.fromisoformat, required=True)
+    wk = sub.add_parser("work", help="claim and run jobs until stopped")
+    wk.add_argument("--name", default=f"{socket.gethostname()}-{os.getpid()}")
+    wk.add_argument("--data-dir", type=Path, default=Path("data"))
+    wk.add_argument("--lease", type=float, default=60.0)
+    wk.add_argument("--exit-when-idle", action="store_true")
     args = parser.parse_args()
 
-    if args.command == "backfill":
+    if args.command in ("backfill", "enqueue"):
         unknown = [s for s in args.stations if s not in STATIONS]
         if unknown:
             raise SystemExit(f"unknown station ids: {unknown}")
+
+    if args.command == "backfill":
         asyncio.run(backfill(args.stations, args.start, args.end, args.data_dir))
+    elif args.command == "enqueue":
+        asyncio.run(enqueue_days(args.stations, args.start, args.end))
+    elif args.command == "work":
+        asyncio.run(work(args.name, args.data_dir, args.lease, args.exit_when_idle))
     else:
         asyncio.run(stats())
 

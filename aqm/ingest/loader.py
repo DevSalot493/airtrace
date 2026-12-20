@@ -84,7 +84,12 @@ class LoadResult:
 
 
 async def load_archive_day(
-    conn: AsyncConnection, station_id: int, day: date, rows: Sequence[ArchiveRow]
+    conn: AsyncConnection,
+    station_id: int,
+    day: date,
+    rows: Sequence[ArchiveRow],
+    *,
+    track_job: bool = True,
 ) -> LoadResult:
     """Load one station-day. Safe to repeat: replays leave one row per key."""
     wrong = {r.location_id for r in rows} - {station_id}
@@ -92,7 +97,8 @@ async def load_archive_day(
         raise ValueError(f"file for station {station_id} contains location ids {sorted(wrong)}")
 
     params = {"station_id": station_id, "day": day}
-    await conn.execute(text(START_JOB), params)
+    if track_job:
+        await conn.execute(text(START_JOB), params)
 
     written = 0
     keys = {(r.parameter, r.units, r.ts) for r in rows}
@@ -112,7 +118,8 @@ async def load_archive_day(
         result = await conn.execute(text(UPSERT_READINGS))
         written = result.rowcount
 
-    await conn.execute(text(FINISH_JOB), params)
+    if track_job:
+        await conn.execute(text(FINISH_JOB), params)
     return LoadResult(
         rows_in_file=len(rows), duplicates_in_file=len(rows) - len(keys), rows_written=written
     )

@@ -1,7 +1,7 @@
 """Worker: claim a job, run its handler while renewing the lease, record the outcome."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 
 import httpx
@@ -86,5 +86,14 @@ def archive_handler(engine: AsyncEngine, client: httpx.AsyncClient, data_dir: Pa
         rows = list(parse_file(path))
         async with engine.begin() as conn:
             await load_archive_day(conn, job.station_id, job.day, rows, track_job=False)
+
+    return handle
+
+
+def by_kind(handlers: Mapping[str, Handler]) -> Handler:
+    """Route each claimed job to the handler for its kind."""
+
+    async def handle(job: ClaimedJob) -> None:
+        await handlers[job.kind](job)
 
     return handle

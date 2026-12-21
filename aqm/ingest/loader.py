@@ -100,23 +100,8 @@ async def load_archive_day(
     if track_job:
         await conn.execute(text(START_JOB), params)
 
-    written = 0
     keys = {(r.parameter, r.units, r.ts) for r in rows}
-    if rows:
-        await conn.execute(text(STAGING_DDL))
-        await conn.execute(text("TRUNCATE staging_readings"))
-        raw = await conn.get_raw_connection()
-        driver = raw.driver_connection
-        assert driver is not None
-        await driver.copy_records_to_table(
-            "staging_readings",
-            records=[(station_id, r.sensors_id, r.ts, r.parameter, r.units, r.value) for r in rows],
-            columns=STAGING_COLUMNS,
-        )
-        await conn.execute(text(UPSERT_PARAMETERS))
-        await conn.execute(text(UPSERT_ALIASES))
-        result = await conn.execute(text(UPSERT_READINGS))
-        written = result.rowcount
+    written = await _stage_and_upsert(conn, station_id, rows, UPSERT_READINGS)
 
     if track_job:
         await conn.execute(text(FINISH_JOB), params)
@@ -128,3 +113,46 @@ async def load_archive_day(
 async def mark_job_failed(conn: AsyncConnection, station_id: int, day: date, error: str) -> None:
     """Call in a fresh transaction after a failed load, so the failure is recorded."""
     await conn.execute(text(FAIL_JOB), {"station_id": station_id, "day": day, "error": error})
+
+
+# API values are provisional: they never touch a row that came from the archive.
+UPSERT_API_READINGS = """
+INSERT INTO readings (station_parameter_id, ts, value, source)
+SELECT DISTINCT ON (sp.id, s.ts) sp.id, s.ts, s.value, 'api'
+FROM staging_readings s
+JOIN station_parameters sp
+  ON sp.station_id = s.station_id AND sp.parameter = s.parameter AND sp.units = s.units
+ORDER BY sp.id, s.ts, s.sensors_id DESC
+ON CONFLICT (station_parameter_id, ts) DO UPDATE
+    SET value = EXCLUDED.value, ingested_at = now()
+    WHERE readings.source = 'api' AND readings.value IS DISTINCT FROM EXCLUDED.value
+"""
+
+
+async def _stage_and_upsert(
+    conn: AsyncConnection, station_id: int, rows: Sequence[ArchiveRow], upsert_sql: str
+) -> int:
+    if not rows:
+        return 0
+    await conn.execute(text(STAGING_DDL))
+    await conn.execute(text("TRUNCATE staging_readings"))
+    raw = await conn.get_raw_connection()
+    driver = raw.driver_connection
+    assert driver is not None
+    await driver.copy_records_to_table(
+        "staging_readings",
+        records=[(station_id, r.sensors_id, r.ts, r.parameter, r.units, r.value) for r in rows],
+        columns=STAGING_COLUMNS,
+    )
+    await conn.execute(text(UPSERT_PARAMETERS))
+    await conn.execute(text(UPSERT_ALIASES))
+    result = await conn.execute(text(upsert_sql))
+    return result.rowcount
+
+
+async def load_api_rows(conn: AsyncConnection, station_id: int, rows: Sequence[ArchiveRow]) -> int:
+    """Upsert API readings for one station. Returns rows inserted or changed."""
+    wrong = {r.location_id for r in rows} - {station_id}
+    if wrong:
+        raise ValueError(f"rows for station {station_id} contain location ids {sorted(wrong)}")
+    return await _stage_and_upsert(conn, station_id, rows, UPSERT_API_READINGS)

@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from aqm.ingest.loader import load_archive_day
+from aqm.ingest.loader import load_api_rows, load_archive_day
 from aqm.ingest.parser import ArchiveRow
 
 STATION = 999001
@@ -133,3 +133,29 @@ async def test_wrong_station_is_rejected(conn: AsyncConnection) -> None:
     )
     with pytest.raises(ValueError, match="location ids"):
         await load_archive_day(conn, STATION, DAY, [bad])
+
+
+async def test_api_value_never_overwrites_archive(conn: AsyncConnection) -> None:
+    await seed_station(conn)
+    await load_archive_day(conn, STATION, DAY, [make_row(10, "pm10", UG, 0, "50")])
+    assert await load_api_rows(conn, STATION, [make_row(10, "pm10", UG, 0, "99")]) == 0
+    value, source = (await conn.execute(text(f"SELECT r.value, r.source {SCOPED}"))).one()
+    assert (value, source) == (Decimal("50"), "archive")
+
+
+async def test_api_revision_updates_api_row_once(conn: AsyncConnection) -> None:
+    await seed_station(conn)
+    assert await load_api_rows(conn, STATION, [make_row(10, "pm10", UG, 0, "50")]) == 1
+    assert await load_api_rows(conn, STATION, [make_row(10, "pm10", UG, 0, "50")]) == 0
+    assert await load_api_rows(conn, STATION, [make_row(10, "pm10", UG, 0, "55")]) == 1
+    assert await scalar(conn, f"SELECT r.value {SCOPED}") == 55
+    assert await scalar(conn, READINGS_COUNT) == 1
+
+
+async def test_archive_replaces_api_row_without_double_count(conn: AsyncConnection) -> None:
+    await seed_station(conn)
+    await load_api_rows(conn, STATION, [make_row(10, "pm10", UG, 0, "1")])
+    await load_archive_day(conn, STATION, DAY, [make_row(10, "pm10", UG, 0, "50")])
+    value, source = (await conn.execute(text(f"SELECT r.value, r.source {SCOPED}"))).one()
+    assert (value, source) == (Decimal("50"), "archive")
+    assert await scalar(conn, READINGS_COUNT) == 1

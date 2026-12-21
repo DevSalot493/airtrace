@@ -134,3 +134,24 @@ async def fail_job(engine: AsyncEngine, job_id: int, worker: str, error: str) ->
             text(FAIL), {"id": job_id, "worker": worker, "error": error[:500]}
         )
     return result.rowcount == 1
+
+
+# A poll repeats all day, so a finished or failed job is re-armed. Pending and running
+# jobs are left alone, which keeps one poll per station at a time.
+ENQUEUE_POLL = """
+INSERT INTO ingestion_jobs (kind, station_id, day)
+VALUES ('api', :station_id, :day)
+ON CONFLICT (kind, station_id, day) DO UPDATE
+    SET status = 'pending', attempts = 0, last_error = NULL, updated_at = now()
+    WHERE ingestion_jobs.status IN ('done', 'failed')
+"""
+
+
+async def enqueue_poll_jobs(engine: AsyncEngine, station_ids: Sequence[int], day: date) -> int:
+    """Create or re-arm one API poll job per station. Returns how many are newly pending."""
+    armed = 0
+    async with engine.begin() as conn:
+        for station_id in station_ids:
+            result = await conn.execute(text(ENQUEUE_POLL), {"station_id": station_id, "day": day})
+            armed += result.rowcount
+    return armed

@@ -5,19 +5,23 @@ import asyncio
 import os
 import socket
 import time
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
+from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from aqm.core.budget import CallBudget
+from aqm.ingest.api_client import OpenAQClient
 from aqm.ingest.downloader import STATIONS, download, list_files
 from aqm.ingest.loader import load_archive_day, mark_job_failed
 from aqm.ingest.parser import parse_file
-from aqm.jobs.claim import enqueue_jobs
-from aqm.jobs.worker import archive_handler, worker_loop
+from aqm.ingest.poller import poll_handler
+from aqm.jobs.claim import enqueue_jobs, enqueue_poll_jobs
+from aqm.jobs.worker import archive_handler, by_kind, worker_loop
 
 SEED_STATION = """
 INSERT INTO stations (id, name, provider, licence_note)
@@ -101,15 +105,33 @@ async def enqueue_days(station_ids: list[int], start: date, end: date) -> None:
 
 async def work(name: str, data_dir: Path, lease: float, exit_when_idle: bool) -> None:
     engine = make_engine()
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+    redis = Redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
+    # A separate client for the API, so the key is never sent to the archive host.
+    headers = {"X-API-Key": os.environ.get("OPENAQ_API_KEY", "")}
+    async with (
+        httpx.AsyncClient(timeout=60, follow_redirects=True) as client,
+        httpx.AsyncClient(timeout=60, headers=headers) as api_http,
+    ):
+        api = OpenAQClient(api_http, CallBudget(redis))
+        handler = by_kind(
+            {
+                "archive": archive_handler(engine, client, data_dir),
+                "api": poll_handler(engine, api),
+            }
+        )
         handled = await worker_loop(
-            engine,
-            name,
-            archive_handler(engine, client, data_dir),
-            lease_seconds=lease,
-            exit_when_idle=exit_when_idle,
+            engine, name, handler, lease_seconds=lease, exit_when_idle=exit_when_idle
         )
     print(f"{name}: handled {handled} jobs")
+    await redis.aclose()
+    await engine.dispose()
+
+
+async def poll(station_ids: list[int]) -> None:
+    engine = make_engine()
+    await seed_stations(engine)
+    armed = await enqueue_poll_jobs(engine, station_ids, datetime.now(UTC).date())
+    print(f"{armed} poll jobs pending")
     await engine.dispose()
 
 
@@ -131,9 +153,11 @@ def main() -> None:
     wk.add_argument("--data-dir", type=Path, default=Path("data"))
     wk.add_argument("--lease", type=float, default=60.0)
     wk.add_argument("--exit-when-idle", action="store_true")
+    pl = sub.add_parser("poll", help="create API poll jobs for the latest readings")
+    pl.add_argument("--stations", nargs="+", type=int, default=list(STATIONS))
     args = parser.parse_args()
 
-    if args.command in ("backfill", "enqueue"):
+    if args.command in ("backfill", "enqueue", "poll"):
         unknown = [s for s in args.stations if s not in STATIONS]
         if unknown:
             raise SystemExit(f"unknown station ids: {unknown}")
@@ -142,6 +166,8 @@ def main() -> None:
         asyncio.run(backfill(args.stations, args.start, args.end, args.data_dir))
     elif args.command == "enqueue":
         asyncio.run(enqueue_days(args.stations, args.start, args.end))
+    elif args.command == "poll":
+        asyncio.run(poll(args.stations))
     elif args.command == "work":
         asyncio.run(work(args.name, args.data_dir, args.lease, args.exit_when_idle))
     else:

@@ -12,6 +12,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "httpx>=0.28",
     "celery[redis]>=5.4",
+    "redis>=5",
 ]
 
 [project.optional-dependencies]
@@ -40,7 +41,7 @@ select = ["E", "F", "I", "UP", "B"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["aqm", "tests"]
+files = ["aqm", "tests", "scripts"]
 
 [[tool.mypy.overrides]]
 module = ["celery", "celery.*"]

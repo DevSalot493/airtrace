@@ -73,11 +73,15 @@ async def list_files(
 
 
 async def download(
-    client: httpx.AsyncClient, f: ArchiveFile, data_dir: Path, attempts: int = 3
+    client: httpx.AsyncClient,
+    f: ArchiveFile,
+    data_dir: Path,
+    attempts: int = 3,
+    force: bool = False,
 ) -> Path:
     """Download to data_dir/archive/<station>/; skip files already on disk."""
     dest = data_dir / "archive" / str(f.station_id) / f.key.rsplit("/", 1)[-1]
-    if dest.exists():
+    if dest.exists() and not force:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")

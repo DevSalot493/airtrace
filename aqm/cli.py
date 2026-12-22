@@ -20,6 +20,7 @@ from aqm.ingest.downloader import STATIONS, download, list_files
 from aqm.ingest.loader import load_archive_day, mark_job_failed
 from aqm.ingest.parser import parse_file
 from aqm.ingest.poller import poll_handler
+from aqm.ingest.reconcile import reconcile_days
 from aqm.jobs.claim import enqueue_jobs, enqueue_poll_jobs
 from aqm.jobs.worker import archive_handler, by_kind, worker_loop
 
@@ -135,6 +136,14 @@ async def poll(station_ids: list[int]) -> None:
     await engine.dispose()
 
 
+async def reconcile(station_ids: list[int], start: date, end: date, data_dir: Path) -> None:
+    engine = make_engine()
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        r = await reconcile_days(engine, client, station_ids, start, end, data_dir)
+    print(f"reconciled {r.files} files, {r.rows} rows, {r.changed} changed, {r.failed} failed")
+    await engine.dispose()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="aqm")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -155,9 +164,14 @@ def main() -> None:
     wk.add_argument("--exit-when-idle", action="store_true")
     pl = sub.add_parser("poll", help="create API poll jobs for the latest readings")
     pl.add_argument("--stations", nargs="+", type=int, default=list(STATIONS))
+    rc = sub.add_parser("reconcile", help="re-fetch archive files and reload changed values")
+    rc.add_argument("--stations", nargs="+", type=int, default=list(STATIONS))
+    rc.add_argument("--day", type=date.fromisoformat, required=True)
+    rc.add_argument("--to", type=date.fromisoformat, default=None)
+    rc.add_argument("--data-dir", type=Path, default=Path("data"))
     args = parser.parse_args()
 
-    if args.command in ("backfill", "enqueue", "poll"):
+    if args.command in ("backfill", "enqueue", "poll", "reconcile"):
         unknown = [s for s in args.stations if s not in STATIONS]
         if unknown:
             raise SystemExit(f"unknown station ids: {unknown}")
@@ -166,6 +180,8 @@ def main() -> None:
         asyncio.run(backfill(args.stations, args.start, args.end, args.data_dir))
     elif args.command == "enqueue":
         asyncio.run(enqueue_days(args.stations, args.start, args.end))
+    elif args.command == "reconcile":
+        asyncio.run(reconcile(args.stations, args.day, args.to or args.day, args.data_dir))
     elif args.command == "poll":
         asyncio.run(poll(args.stations))
     elif args.command == "work":

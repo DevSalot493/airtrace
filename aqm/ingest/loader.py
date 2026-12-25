@@ -129,6 +129,24 @@ ON CONFLICT (station_parameter_id, ts) DO UPDATE
 """
 
 
+# DO UPDATE rather than DO NOTHING: it locks the queued row until this load commits, so a
+# concurrent rebuild skips the hour instead of dequeuing it before the new value is visible.
+MARK_DIRTY = """
+WITH changed AS (
+{upsert}
+RETURNING station_parameter_id, ts
+), marked AS (
+    INSERT INTO dirty_hours (station_parameter_id, hour_ts)
+    SELECT DISTINCT station_parameter_id,
+        date_trunc('hour', ts - interval '1 microsecond', 'Asia/Kolkata')
+    FROM changed
+    ORDER BY 1, 2
+    ON CONFLICT (station_parameter_id, hour_ts) DO UPDATE SET marked_at = now()
+)
+SELECT count(*) FROM changed
+"""
+
+
 async def _stage_and_upsert(
     conn: AsyncConnection, station_id: int, rows: Sequence[ArchiveRow], upsert_sql: str
 ) -> int:
@@ -146,8 +164,8 @@ async def _stage_and_upsert(
     )
     await conn.execute(text(UPSERT_PARAMETERS))
     await conn.execute(text(UPSERT_ALIASES))
-    result = await conn.execute(text(upsert_sql))
-    return result.rowcount
+    result = await conn.execute(text(MARK_DIRTY.format(upsert=upsert_sql)))
+    return int(result.scalar_one())
 
 
 async def load_api_rows(conn: AsyncConnection, station_id: int, rows: Sequence[ArchiveRow]) -> int:

@@ -9,6 +9,7 @@ import httpx
 from celery import Celery
 from dotenv import load_dotenv
 
+from aqm.analytics.rollups import rebuild_dirty
 from aqm.cli import make_engine, seed_stations
 from aqm.ingest.downloader import STATIONS, list_files
 from aqm.ingest.reconcile import reconcile_days
@@ -36,6 +37,10 @@ app.conf.beat_schedule = {
     "reconcile-recent-archive": {
         "task": "aqm.reconcile_recent",
         "schedule": float(os.environ.get("AQM_RECONCILE_SECONDS", "86400")),
+    },
+    "rebuild-dirty-rollups": {
+        "task": "aqm.rebuild_rollups",
+        "schedule": float(os.environ.get("AQM_ROLLUP_SECONDS", "300")),
     },
 }
 
@@ -96,5 +101,18 @@ def reconcile_recent() -> int:
     return asyncio.run(_reconcile_recent())
 
 
+async def _rebuild_rollups() -> int:
+    engine = make_engine()
+    hours = await rebuild_dirty(engine)
+    await engine.dispose()
+    return hours
+
+
+def rebuild_rollups() -> int:
+    """Rebuild the rollups for every hour changed since the last run."""
+    return asyncio.run(_rebuild_rollups())
+
+
+rebuild_rollups_task = app.task(name="aqm.rebuild_rollups")(rebuild_rollups)
 enqueue_poll_task = app.task(name="aqm.enqueue_poll")(enqueue_poll)
 reconcile_recent_task = app.task(name="aqm.reconcile_recent")(reconcile_recent)

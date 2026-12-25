@@ -14,6 +14,7 @@ from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from aqm.analytics.rollups import rebuild_dirty
 from aqm.core.budget import CallBudget
 from aqm.ingest.api_client import OpenAQClient
 from aqm.ingest.downloader import STATIONS, download, list_files
@@ -144,6 +145,14 @@ async def reconcile(station_ids: list[int], start: date, end: date, data_dir: Pa
     await engine.dispose()
 
 
+async def rollup() -> None:
+    engine = make_engine()
+    t0 = time.perf_counter()
+    hours = await rebuild_dirty(engine)
+    print(f"rebuilt {hours} hours in {time.perf_counter() - t0:.1f}s")
+    await engine.dispose()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="aqm")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -153,6 +162,7 @@ def main() -> None:
     bf.add_argument("--to", dest="end", type=date.fromisoformat, required=True)
     bf.add_argument("--data-dir", type=Path, default=Path("data"))
     sub.add_parser("stats", help="row counts and job status")
+    sub.add_parser("rollup", help="rebuild hourly rollups for changed hours")
     eq = sub.add_parser("enqueue", help="create archive jobs for days that have files")
     eq.add_argument("--stations", nargs="+", type=int, default=list(STATIONS))
     eq.add_argument("--from", dest="start", type=date.fromisoformat, required=True)
@@ -184,6 +194,8 @@ def main() -> None:
         asyncio.run(reconcile(args.stations, args.day, args.to or args.day, args.data_dir))
     elif args.command == "poll":
         asyncio.run(poll(args.stations))
+    elif args.command == "rollup":
+        asyncio.run(rollup())
     elif args.command == "work":
         asyncio.run(work(args.name, args.data_dir, args.lease, args.exit_when_idle))
     else:

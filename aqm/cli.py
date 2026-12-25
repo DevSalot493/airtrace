@@ -6,6 +6,7 @@ import os
 import socket
 import time
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -14,6 +15,7 @@ from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from aqm.alerts.evaluator import run_cycle
 from aqm.analytics.rollups import rebuild_dirty
 from aqm.core.budget import CallBudget
 from aqm.ingest.api_client import OpenAQClient
@@ -153,6 +155,32 @@ async def rollup() -> None:
     await engine.dispose()
 
 
+ADD_RULE = """
+INSERT INTO alert_rules (station_id, kind, parameter, threshold, clear_below,
+    min_duration_hours, clear_hours, cooldown_hours, max_age_hours)
+VALUES (:station, :kind, :parameter, :threshold, :clear_below,
+    :min_hours, :clear_hours, :cooldown_hours, :max_age_hours)
+RETURNING id
+"""
+
+
+async def add_rule(values: dict[str, object]) -> None:
+    engine = make_engine()
+    async with engine.begin() as conn:
+        rule_id = (await conn.execute(text(ADD_RULE), values)).scalar_one()
+    print(f"added rule {rule_id}")
+    await engine.dispose()
+
+
+async def evaluate() -> None:
+    engine = make_engine()
+    alerts = await run_cycle(engine)
+    for a in alerts:
+        print(f"{a.event} rule={a.rule_id} station={a.station_id} since={a.since} value={a.value}")
+    print(f"{len(alerts)} alerts")
+    await engine.dispose()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="aqm")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -163,6 +191,17 @@ def main() -> None:
     bf.add_argument("--data-dir", type=Path, default=Path("data"))
     sub.add_parser("stats", help="row counts and job status")
     sub.add_parser("rollup", help="rebuild hourly rollups for changed hours")
+    sub.add_parser("evaluate", help="rebuild rollups and evaluate alert rules")
+    ar = sub.add_parser("add-rule", help="create an alert rule")
+    ar.add_argument("--kind", choices=["threshold", "stale"], default="threshold")
+    ar.add_argument("--station", type=int, default=None, help="default: all stations")
+    ar.add_argument("--parameter", choices=["pm25", "pm10"], default=None)
+    ar.add_argument("--threshold", type=Decimal, default=None)
+    ar.add_argument("--clear-below", type=Decimal, default=None)
+    ar.add_argument("--min-hours", type=int, default=1)
+    ar.add_argument("--clear-hours", type=int, default=2)
+    ar.add_argument("--cooldown-hours", type=int, default=0)
+    ar.add_argument("--max-age-hours", type=int, default=None)
     eq = sub.add_parser("enqueue", help="create archive jobs for days that have files")
     eq.add_argument("--stations", nargs="+", type=int, default=list(STATIONS))
     eq.add_argument("--from", dest="start", type=date.fromisoformat, required=True)
@@ -196,6 +235,14 @@ def main() -> None:
         asyncio.run(poll(args.stations))
     elif args.command == "rollup":
         asyncio.run(rollup())
+    elif args.command == "evaluate":
+        asyncio.run(evaluate())
+    elif args.command == "add-rule":
+        fields = (
+            "station kind parameter threshold clear_below min_hours clear_hours "
+            "cooldown_hours max_age_hours"
+        ).split()
+        asyncio.run(add_rule({name: getattr(args, name) for name in fields}))
     elif args.command == "work":
         asyncio.run(work(args.name, args.data_dir, args.lease, args.exit_when_idle))
     else:

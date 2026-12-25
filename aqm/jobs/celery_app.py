@@ -9,7 +9,7 @@ import httpx
 from celery import Celery
 from dotenv import load_dotenv
 
-from aqm.analytics.rollups import rebuild_dirty
+from aqm.alerts.evaluator import run_cycle
 from aqm.cli import make_engine, seed_stations
 from aqm.ingest.downloader import STATIONS, list_files
 from aqm.ingest.reconcile import reconcile_days
@@ -103,13 +103,15 @@ def reconcile_recent() -> int:
 
 async def _rebuild_rollups() -> int:
     engine = make_engine()
-    hours = await rebuild_dirty(engine)
+    alerts = await run_cycle(engine)
+    for alert in alerts:
+        print(alert)
     await engine.dispose()
-    return hours
+    return len(alerts)
 
 
 def rebuild_rollups() -> int:
-    """Rebuild the rollups for every hour changed since the last run."""
+    """Rebuild changed rollups and evaluate alert rules. Returns the number of alerts."""
     return asyncio.run(_rebuild_rollups())
 
 
